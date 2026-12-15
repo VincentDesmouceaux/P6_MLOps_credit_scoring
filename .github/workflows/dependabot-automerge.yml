@@ -1,121 +1,107 @@
 name: Dependabot Secure Auto Merge
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: dependabot-automerge-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: dependabot-secure-automerge
+  cancel-in-progress: false
 
 jobs:
   automerge:
     name: Dependabot eligibility
-
-    if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.draft == false
-
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     permissions:
       contents: write
       pull-requests: write
 
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check eligibility
-        id: eligibility
-        env:
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
-          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        shell: bash
+      - name: Verify protected branch
         run: |
           set -euo pipefail
-
-          echo "eligible=false" >> "$GITHUB_OUTPUT"
-
-          echo "Ecosystem: $ECOSYSTEM"
-          echo "Dependencies: $DEPENDENCIES"
-          echo "Update type: $UPDATE_TYPE"
-
-          if [[ "$ECOSYSTEM" != "uv" && "$ECOSYSTEM" != "pip" ]]; then
-            echo "Manual review: unsupported ecosystem"
-            exit 0
-          fi
-
-          case "$UPDATE_TYPE" in
-            version-update:semver-patch|version-update:semver-minor)
-              ;;
-            *)
-              echo "Manual review: major or unknown update"
-              exit 0
-              ;;
-          esac
-
-          if [[ -z "$DEPENDENCIES" || "$DEPENDENCIES" == *,* ]]; then
-            echo "Manual review: grouped or unknown dependencies"
-            exit 0
-          fi
-
-          FILES=$(gh pr view "$PR_URL" \
-            --json files \
-            --jq '.files[].path')
-
-          if [[ -z "$FILES" ]]; then
-            echo "Manual review: no changed files"
-            exit 0
-          fi
-
-          while IFS= read -r file; do
-            case "$file" in
-              uv.lock|pyproject.toml)
-                ;;
-              *)
-                echo "Manual review: unexpected file $file"
-                exit 0
-                ;;
-            esac
-          done <<< "$FILES"
-
-          echo "eligible=true" >> "$GITHUB_OUTPUT"
-
-      - name: Verify branch protection
-        if: steps.eligibility.outputs.eligible == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
           gh api "repos/$REPO/branches/main" \
             --jq '.protected' | grep -qx true
 
-          gh api \
-            "repos/$REPO/branches/main/protection/required_status_checks" \
-            --jq '.contexts[]' | grep -Fxq "Python validation"
+      - name: Process eligible Dependabot PRs
+        run: |
+          set -euo pipefail
 
-      - name: Enable secure auto-merge
-        if: steps.eligibility.outputs.eligible == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge "$PR_URL" --auto --squash
+          gh pr list --repo "$REPO" \
+            --base main --state open --limit 100 \
+            --json number,author,isDraft,headRefName \
+            > /tmp/dependabot-prs.json
+
+          jq -r '
+            .[] |
+            select(
+              (.author.login == "app/dependabot" or
+               .author.login == "dependabot[bot]" or
+               .author.login == "dependabot") and
+              .isDraft == false and
+              (.headRefName | startswith("dependabot/uv/"))
+            ) | .number
+          ' /tmp/dependabot-prs.json |
+          while read -r PR; do
+
+            echo "Inspecting PR #$PR"
+
+            gh api "repos/$REPO/pulls/$PR" \
+              > /tmp/pr.json
+
+            jq -e --arg repo "$REPO" '
+              .user.login == "dependabot[bot]" and
+              .head.repo.full_name == $repo and
+              .base.ref == "main" and
+              .draft == false
+            ' /tmp/pr.json >/dev/null || continue
+
+            TITLE="$(jq -r '.title' /tmp/pr.json)"
+            SHA="$(jq -r '.head.sha' /tmp/pr.json)"
+
+            if [[ "$TITLE" =~ ^Bump[[:space:]][a-zA-Z0-9_.-]+[[:space:]]from[[:space:]]([0-9]+)\.([0-9]+)\.([0-9]+)[[:space:]]to[[:space:]]([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              OLD_MAJOR="${BASH_REMATCH[1]}"
+              NEW_MAJOR="${BASH_REMATCH[4]}"
+
+              if [[ "$OLD_MAJOR" != "$NEW_MAJOR" ]]; then
+                echo "Major update: manual review"
+                continue
+              fi
+            else
+              echo "Grouped or ambiguous update: manual review"
+              continue
+            fi
+
+            gh api --paginate \
+              "repos/$REPO/pulls/$PR/files?per_page=100" \
+              --slurp > /tmp/pr-files.json
+
+            jq -e '
+              add |
+              length > 0 and
+              all(.[]; .filename == "uv.lock" or
+                       .filename == "pyproject.toml")
+            ' /tmp/pr-files.json >/dev/null || continue
+
+            if ! gh pr checks "$PR" \
+              --repo "$REPO" --required; then
+              echo "Required checks not ready"
+              continue
+            fi
+
+            gh pr merge "$PR" \
+              --repo "$REPO" \
+              --match-head-commit "$SHA" \
+              --auto --squash
+
+          done
